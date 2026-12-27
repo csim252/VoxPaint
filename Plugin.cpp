@@ -233,6 +233,9 @@ struct Editor : juce::AudioProcessorEditor, juce::Timer, juce::FileDragAndDropTa
             k.setColour(juce::Slider::thumbColourId, juce::Colours::white);
             k.onDragEnd = [this, i] { p.mix[i] = (float) knob[i].getValue(); p.render(); };
         }
+        // never keep the keyboard, so Space stays with FL Studio
+        setWantsKeyboardFocus(false); setMouseClickGrabsKeyboardFocus(false);
+        for (auto* c : getChildren()) { c->setWantsKeyboardFocus(false); c->setMouseClickGrabsKeyboardFocus(false); }
         setResizable(true, true); setResizeLimits(1100, 540, 2200, 1200); setSize(1100, 660); startTimerHz(30);
     }
     void open(const juce::File& f) { if (p.load(f)) { v0 = 0; v1 = 1; recB.setToggleState(false, juce::dontSendNotification); } }
