@@ -1,8 +1,8 @@
 #include <juce_audio_utils/juce_audio_utils.h>
 struct Block { double a, b; int f; };
-static const char* names[] = { "TAPE", "PHONE", "REVERSE", "THROW", "STUTTER", "DEMON", "DOUBLER", "HARMONY" };
-static const juce::uint32 cols[] = { 0xffffe04a, 0xffff9d3b, 0xff4f8cff, 0xffb56cff, 0xff3dff8b, 0xff8b7bff, 0xff2fd39b, 0xff7fe0e0 };
-static const int order[] = { 3, 2, 4, 0, 5, 6, 1, 7 };
+static const char* names[] = { "TAPE", "PHONE", "REVERSE", "THROW", "STUTTER", "DEMON", "DOUBLER", "HARMONY", "AUTOTUNE" };
+static const juce::uint32 cols[] = { 0xffffe04a, 0xffff9d3b, 0xff4f8cff, 0xffb56cff, 0xff3dff8b, 0xff8b7bff, 0xff2fd39b, 0xff7fe0e0, 0xffffffff };
+static const int order[] = { 8, 3, 2, 4, 0, 5, 6, 1, 7 };
 
 // aligned overlap-add pitch shifter (keeps length)
 static std::vector<float> shift(const std::vector<float>& x, double ratio, double sr) {
@@ -29,6 +29,45 @@ static std::vector<float> shift(const std::vector<float>& x, double ratio, doubl
     return y;
 }
 
+// autotune: detect the period, then PSOLA each grain to the nearest semitone (keeps formants)
+static std::vector<float> tune(const std::vector<float>& x, double sr) {
+    const int n = (int) x.size(), lo = (int) (sr / 600), hi = (int) (sr / 70), W = (int) (sr * 0.025), hop = (int) (sr * 0.01);
+    std::vector<int> per;
+    for (int s = 0; s < n; s += hop) {
+        std::vector<float> d((size_t) hi + 1, 1.0f); float run = 0; int best = 0;
+        for (int l = 1; l <= hi && s + W + hi < n; ++l) {
+            float e = 0; for (int i = 0; i < W; i += 2) { const float v = x[s + i] - x[s + i + l]; e += v * v; }
+            run += e; d[l] = run > 0 ? e * l / run : 1.0f;
+        }
+        for (int l = lo; l < hi; ++l) if (d[l] < 0.2f) { while (l + 1 < hi && d[l + 1] < d[l]) ++l; best = l; break; }
+        per.push_back(best);
+    }
+    auto periodAt = [&](int i) { return per[(size_t) juce::jmin((int) per.size() - 1, i / hop)]; };
+    std::vector<int> mark;
+    for (int a = 0; a < n;) {
+        mark.push_back(a);
+        const int T = periodAt(a); int next = a + (T ? T : (int) (sr * 0.005));
+        if (T) { int top = next; for (int i = next - T / 5; i <= next + T / 5 && i < n; ++i) if (top >= n || x[i] > x[top]) top = i; next = top; }
+        a = next;
+    }
+    std::vector<float> y((size_t) n, 0.0f), norm((size_t) n, 0.0f);
+    size_t j = 0;
+    for (double s = 0; s < n;) {
+        while (j + 1 < mark.size() && std::abs(mark[j + 1] - s) <= std::abs(mark[j] - s)) ++j;
+        const int m = mark[j]; int T = periodAt(m); double ratio = 1;
+        if (T) { const double midi = 69 + 12 * std::log2(sr / T / 440); ratio = std::pow(2.0, (std::round(midi) - midi) / 12); }
+        else T = (int) (sr * 0.005);
+        for (int i = -T; i < T; ++i) {
+            const int o = (int) s + i; if (o < 0 || o >= n || m + i < 0 || m + i >= n) continue;
+            const float w = 0.5f + 0.5f * std::cos(3.14159265f * i / T);
+            y[o] += w * x[m + i]; norm[o] += w;
+        }
+        s += T / ratio;
+    }
+    for (int i = 0; i < n; ++i) y[i] = norm[i] > 0.001f ? y[i] / norm[i] : x[i];
+    return y;
+}
+
 struct Proc : juce::AudioProcessor {
     juce::AudioBuffer<float> dry, wet;
     juce::SpinLock lock;
@@ -38,7 +77,7 @@ struct Proc : juce::AudioProcessor {
     double sr = 0;
     std::vector<Block> blocks, redo;
     std::atomic<bool> preview { false }, loop { false };
-    float mix[8] = { 1, 1, 1, 1, 1, 1, 1, 1 };
+    float mix[9] = { 1, 1, 1, 1, 1, 1, 1, 1, 1 };
     bool load(const juce::File& file) {
         juce::AudioFormatManager fm; fm.registerBasicFormats();
         std::unique_ptr<juce::AudioFormatReader> r(fm.createReaderFor(file));
@@ -121,7 +160,7 @@ struct Proc : juce::AudioProcessor {
                 if (blk.f == 5) {
                     const auto lo = shift(x, c ? 0.503 : 0.497, sr), mid = shift(x, c ? 0.67 : 0.665, sr);
                     const float lp = (float) std::exp(-juce::MathConstants<double>::twoPi * 3200 / sr); float st = 0;
-                    for (int i = 0; i < n; ++i) { st = (1 - lp) * std::tanh((lo[i] + mid[i] * 0.7f) / pk * 3.0f) + lp * st; y[i] = st * pk; }
+                    for (int i = 0; i < n; ++i) { st = (1 - lp) * std::tanh((lo[i] + mid[i] * 0.7f) / pk * 1.8f) + lp * st; y[i] = st * pk; }
                 }
                 if (blk.f == 6) {
                     const auto v = shift(x, c ? 1.008 : 0.992, sr); const int del = (int) (sr * (c ? 0.024 : 0.015));
@@ -131,8 +170,10 @@ struct Proc : juce::AudioProcessor {
                     const auto third = shift(x, 1.26, sr), fifth = shift(x, 1.498, sr);
                     for (int i = 0; i < n; ++i) y[i] = x[i] * 0.7f + third[i] * 0.45f + fifth[i] * 0.4f;
                 }
-                for (int i = 0; i < n; ++i) { const float w = mix[blk.f] * juce::jmin(1.0f, i / 200.0f, (n - i) / 200.0f); d[a + i] = x[i] * (1 - w) + y[i] * w; }
+                if (blk.f == 8) y = tune(x, sr);
+                for (int i = 0; i < n; ++i) { const float w = mix[blk.f] * juce::jmin(1.0f, i / 480.0f, (n - i) / 480.0f); d[a + i] = x[i] * (1 - w) + y[i] * w; }
             }
+        for (int c = 0; c < 2; ++c) { float* d = tmp.getWritePointer(c); for (int i = 0; i < total; ++i) { const float m = std::abs(d[i]); if (m > 0.9f) d[i] = std::copysign(0.9f + 0.09f * std::tanh((m - 0.9f) / 0.09f), d[i]); } }
         const juce::SpinLock::ScopedLockType l(lock);
         wet.makeCopyOf(tmp, true);
     }
@@ -157,7 +198,7 @@ struct Editor : juce::AudioProcessorEditor, juce::Timer, juce::FileDragAndDropTa
     juce::TextButton loadB { "LOAD AUDIO" }, playB { "PLAY" }, recB { "REC" }, undoB { "UNDO" }, redoB { "REDO" }, clearB { "CLEAR" }, drawB { "DRAW" }, eraseB { "ERASE" }, loopB { "LOOP" }, handB { "HAND" }, followB { "FOLLOW" }, snapB { "SNAP" };
     int edit = -1, side = 0; float hover = -1;
     bool panning = false, seeking = false; double panFrom = 0; int lastPos = 0;
-    juce::Slider knob[8];
+    juce::Slider knob[9];
     std::unique_ptr<juce::FileChooser> chooser;
     int cur = 0; double v0 = 0, v1 = 1, start = -1, end = -1;
     Editor(Proc& o) : AudioProcessorEditor(o), p(o) {
@@ -184,7 +225,7 @@ struct Editor : juce::AudioProcessorEditor, juce::Timer, juce::FileDragAndDropTa
         undoB.onClick = [this] { if (!p.blocks.empty()) { p.redo.push_back(p.blocks.back()); p.blocks.pop_back(); p.render(); } };
         redoB.onClick = [this] { if (!p.redo.empty()) { p.blocks.push_back(p.redo.back()); p.redo.pop_back(); p.render(); } };
         clearB.onClick = [this] { p.blocks.clear(); p.redo.clear(); p.render(); };
-        for (int i = 0; i < 8; ++i) {
+        for (int i = 0; i < 9; ++i) {
             auto& k = knob[i]; addAndMakeVisible(k);
             k.setSliderStyle(juce::Slider::RotaryHorizontalVerticalDrag); k.setTextBoxStyle(juce::Slider::NoTextBox, true, 0, 0);
             k.setRange(0, 1); k.setValue(p.mix[i], juce::dontSendNotification);
@@ -199,14 +240,14 @@ struct Editor : juce::AudioProcessorEditor, juce::Timer, juce::FileDragAndDropTa
     void filesDropped(const juce::StringArray& f, int, int) override { open(juce::File(f[0])); }
     juce::Rectangle<int> wave() const { return { 12, 60, getWidth() - 24, getHeight() - 240 }; }
     juce::Rectangle<int> mini() const { return { 12, getHeight() - 172, getWidth() - 24, 34 }; }
-    juce::Rectangle<int> card(int i) const { const int w = (getWidth() - 24) / 8; int slot = 0; while (order[slot] != i) ++slot; return { 12 + slot * w, getHeight() - 126, w - 8, 112 }; }
+    juce::Rectangle<int> card(int i) const { const int w = (getWidth() - 24) / 9; int slot = 0; while (order[slot] != i) ++slot; return { 12 + slot * w, getHeight() - 126, w - 8, 112 }; }
     double toSong(float x) const { return juce::jlimit(0.0, 1.0, v0 + (x - wave().getX()) / wave().getWidth() * (v1 - v0)); }
     float toX(double t) const { return (float) (wave().getX() + (t - v0) / (v1 - v0) * wave().getWidth()); }
     void resized() override {
         drawB.setBounds(130, 14, 60, 30); eraseB.setBounds(194, 14, 60, 30); loadB.setBounds(266, 14, 110, 30);
         playB.setBounds(380, 14, 60, 30); loopB.setBounds(444, 14, 60, 30); recB.setBounds(508, 14, 60, 30); handB.setBounds(572, 14, 60, 30); followB.setBounds(636, 14, 74, 30); snapB.setBounds(714, 14, 64, 30);
         undoB.setBounds(getWidth() - 228, 14, 68, 30); redoB.setBounds(getWidth() - 154, 14, 68, 30); clearB.setBounds(getWidth() - 80, 14, 68, 30);
-        for (int i = 0; i < 8; ++i) knob[i].setBounds(card(i).getX() + 6, card(i).getY() + 48, 56, 56);
+        for (int i = 0; i < 9; ++i) knob[i].setBounds(card(i).getX() + 6, card(i).getY() + 48, 56, 56);
     }
     void bars(juce::Graphics& g, juce::Rectangle<int> r, double from, double to, bool colour) {
         const int total = p.len, step = 5;
@@ -254,7 +295,7 @@ struct Editor : juce::AudioProcessorEditor, juce::Timer, juce::FileDragAndDropTa
         g.setColour(juce::Colours::white); g.setFont(24.0f); g.drawText("voxpaint", 14, 14, 110, 30, juce::Justification::left);
         g.setColour(juce::Colour(0xff0d0d0e)); g.fillRoundedRectangle(wave().toFloat(), 8); g.fillRoundedRectangle(mini().toFloat(), 6);
         const int total = p.len;
-        for (int i = 0; i < 8; ++i) {
+        for (int i = 0; i < 9; ++i) {
             const auto c = card(i); int count = 0; for (auto& b : p.blocks) count += b.f == i;
             g.setColour(juce::Colour(0xff1b1b1d)); g.fillRoundedRectangle(c.toFloat(), 10);
             g.setColour(juce::Colour(i == cur ? cols[i] : 0xff2c2c2f)); g.drawRoundedRectangle(c.toFloat().reduced(1), 10, i == cur ? 2.0f : 1.0f);
@@ -279,7 +320,7 @@ struct Editor : juce::AudioProcessorEditor, juce::Timer, juce::FileDragAndDropTa
         for (auto& b : p.blocks) block(b.a, b.b, b.f);
         if (start >= 0) block(juce::jmin(start, end), juce::jmax(start, end), cur);
         track(g, wave().withTrimmedTop(24).withTrimmedBottom(48));
-        for (int i = 0; i < 8; ++i) { g.setColour(juce::Colour(0xff1c1c1f)); g.fillRect(wave().getX(), wave().getBottom() - 44 + i * 5, wave().getWidth(), 1); }
+        for (int i = 0; i < 9; ++i) { g.setColour(juce::Colour(0xff1c1c1f)); g.fillRect(wave().getX(), wave().getBottom() - 44 + i * 5, wave().getWidth(), 1); }
         for (auto& b : p.blocks) { g.setColour(juce::Colour(cols[b.f])); g.fillRect(toX(b.a), (float) (wave().getBottom() - 45 + b.f * 5), toX(b.b) - toX(b.a), 3.0f); }
         if (hover >= 0) {
             g.setColour(juce::Colours::white.withAlpha(0.35f)); g.fillRect(hover, (float) wave().getY(), 1.0f, (float) wave().getHeight());
@@ -288,7 +329,7 @@ struct Editor : juce::AudioProcessorEditor, juce::Timer, juce::FileDragAndDropTa
         g.setColour(juce::Colours::white); g.fillRect(toX((double) p.pos / total), (float) wave().getY(), 1.5f, (float) wave().getHeight());
     }
     void mouseDown(const juce::MouseEvent& e) override {
-        for (int i = 0; i < 8; ++i) if (card(i).contains(e.getPosition())) { cur = i; return; }
+        for (int i = 0; i < 9; ++i) if (card(i).contains(e.getPosition())) { cur = i; return; }
         if (p.len == 0) return;
         if (mini().contains(e.getPosition())) { mouseDrag(e); return; }
         if (!wave().contains(e.getPosition()) || p.rec) return;
