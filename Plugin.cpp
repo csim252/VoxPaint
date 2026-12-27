@@ -10,7 +10,23 @@ struct Proc : juce::AudioProcessor {
     std::atomic<int> len { 0 }, pos { 0 };
     std::atomic<double> bpm { 140.0 };
     double sr = 0;
-    std::vector<Block> blocks;
+    std::vector<Block> blocks, redo;
+    std::atomic<bool> preview { false };
+    float mix[5] = { 1, 1, 1, 1, 1 };
+    bool load(const juce::File& file) {
+        juce::AudioFormatManager fm; fm.registerBasicFormats();
+        std::unique_ptr<juce::AudioFormatReader> r(fm.createReaderFor(file));
+        if (!r || sr <= 0) return false;
+        const double ratio = r->sampleRate / sr;
+        const int in = (int) juce::jmin((juce::int64) (r->sampleRate * 240), r->lengthInSamples), out = juce::jmin((int) (in / ratio), dry.getNumSamples());
+        juce::AudioBuffer<float> src(2, in + 8), dst(2, out); src.clear();
+        r->read(&src, 0, in, 0, true, true);
+        for (int c = 0; c < 2; ++c) { juce::LagrangeInterpolator li; li.process(ratio, src.getReadPointer(c), dst.getWritePointer(c), out, in + 8, 0); }
+        const juce::SpinLock::ScopedLockType l(lock);
+        rec = false; preview = false; blocks.clear(); redo.clear(); dry.clear(); wet.clear();
+        for (int c = 0; c < 2; ++c) { dry.copyFrom(c, 0, dst, c, 0, out); wet.copyFrom(c, 0, dst, c, 0, out); }
+        len = out; pos = 0; return true;
+    }
 
     Proc() : AudioProcessor(BusesProperties().withInput("In", juce::AudioChannelSet::stereo()).withOutput("Out", juce::AudioChannelSet::stereo())) {}
     void prepareToPlay(double r, int) override {
@@ -19,9 +35,18 @@ struct Proc : juce::AudioProcessor {
         dry.setSize(2, (int) (r * 240)); wet.setSize(2, (int) (r * 240)); dry.clear(); wet.clear();
     }
     void processBlock(juce::AudioBuffer<float>& io, juce::MidiBuffer&) override {
-        auto* head = getPlayHead(); if (head == nullptr) return;
-        auto p = head->getPosition(); if (!p || !p->getIsPlaying()) return;
-        if (auto b = p->getBpm()) bpm = *b;
+        auto* head = getPlayHead(); juce::Optional<juce::AudioPlayHead::PositionInfo> p;
+        if (head != nullptr) p = head->getPosition();
+        if (p) if (auto b = p->getBpm()) bpm = *b;
+        if (!p || !p->getIsPlaying()) {
+            if (!preview) return;
+            juce::SpinLock::ScopedTryLockType l(lock); if (!l.isLocked()) return;
+            const int at = pos, m = juce::jmin(io.getNumSamples(), len - at);
+            if (m <= 0) { preview = false; pos = 0; return; }
+            for (int c = 0; c < io.getNumChannels() && c < 2; ++c) io.copyFrom(c, 0, wet, c, at, m);
+            pos = at + m; return;
+        }
+        preview = false;
         auto t = p->getTimeInSamples(); if (!t) return;
         const auto s = *t; const int n = io.getNumSamples();
         if (s < 0 || s + n > dry.getNumSamples()) return;
@@ -61,13 +86,13 @@ struct Proc : juce::AudioProcessor {
                 if (blk.f == 2) std::reverse(y.begin(), y.end());
                 if (blk.f == 3) {
                     for (int e = 1; e <= 4; ++e) {
-                        const float g = 0.75f * std::pow(0.6f, (float) e - 1) * (e % 2 == c ? 0.3f : 1.0f);
+                        const float g = mix[3] * 0.75f * std::pow(0.6f, (float) e - 1) * (e % 2 == c ? 0.3f : 1.0f);
                         for (int i = 0; i < n && a + i + beat * e < total; ++i) d[a + i + beat * e] += x[i] * g;
                     }
                     continue;
                 }
                 if (blk.f == 4) { const int q = juce::jmax(1, beat / 4); for (int i = 0; i < n; ++i) y[i] = x[i % q]; }
-                for (int i = 0; i < n; ++i) { const float w = juce::jmin(1.0f, i / 200.0f, (n - i) / 200.0f); d[a + i] = x[i] * (1 - w) + y[i] * w; }
+                for (int i = 0; i < n; ++i) { const float w = mix[blk.f] * juce::jmin(1.0f, i / 200.0f, (n - i) / 200.0f); d[a + i] = x[i] * (1 - w) + y[i] * w; }
             }
         const juce::SpinLock::ScopedLockType l(lock);
         wet.makeCopyOf(tmp, true);
@@ -88,57 +113,105 @@ struct Proc : juce::AudioProcessor {
     void setStateInformation(const void*, int) override {}
 };
 
-struct Editor : juce::AudioProcessorEditor, juce::Timer {
+struct Editor : juce::AudioProcessorEditor, juce::Timer, juce::FileDragAndDropTarget {
     Proc& p;
-    juce::TextButton recB { "REC" }, undoB { "UNDO" }, clearB { "CLEAR" }, fx[5];
+    juce::TextButton loadB { "LOAD AUDIO" }, playB { "PLAY" }, recB { "REC" }, undoB { "UNDO" }, redoB { "REDO" }, clearB { "CLEAR" };
+    juce::Slider knob[5];
+    std::unique_ptr<juce::FileChooser> chooser;
     int cur = 0; double v0 = 0, v1 = 1, start = -1, end = -1;
     Editor(Proc& o) : AudioProcessorEditor(o), p(o) {
-        for (auto* b : { &recB, &undoB, &clearB }) addAndMakeVisible(b);
-        recB.setClickingTogglesState(true);
-        recB.setToggleState(p.rec, juce::dontSendNotification);
+        for (auto* b : { &loadB, &playB, &recB, &undoB, &redoB, &clearB }) {
+            addAndMakeVisible(b); b->setColour(juce::TextButton::buttonColourId, juce::Colour(0xff1e1e20));
+        }
+        recB.setClickingTogglesState(true); recB.setToggleState(p.rec, juce::dontSendNotification);
         recB.setColour(juce::TextButton::buttonOnColourId, juce::Colours::red);
         recB.onClick = [this] { p.rec = recB.getToggleState(); if (!p.rec) p.render(); };
-        undoB.onClick = [this] { if (!p.blocks.empty()) p.blocks.pop_back(); p.render(); };
-        clearB.onClick = [this] { p.blocks.clear(); p.render(); };
+        loadB.onClick = [this] {
+            chooser = std::make_unique<juce::FileChooser>("Load audio", juce::File(), "*.wav;*.mp3;*.flac;*.ogg;*.aif");
+            chooser->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
+                [this](const juce::FileChooser& c) { if (c.getResult().existsAsFile()) open(c.getResult()); });
+        };
+        playB.onClick = [this] { p.preview = !p.preview; };
+        undoB.onClick = [this] { if (!p.blocks.empty()) { p.redo.push_back(p.blocks.back()); p.blocks.pop_back(); p.render(); } };
+        redoB.onClick = [this] { if (!p.redo.empty()) { p.blocks.push_back(p.redo.back()); p.redo.pop_back(); p.render(); } };
+        clearB.onClick = [this] { p.blocks.clear(); p.redo.clear(); p.render(); };
         for (int i = 0; i < 5; ++i) {
-            addAndMakeVisible(fx[i]); fx[i].setButtonText(names[i]);
-            fx[i].setRadioGroupId(1); fx[i].setClickingTogglesState(true);
-            fx[i].setColour(juce::TextButton::buttonOnColourId, juce::Colour(cols[i]));
-            fx[i].setColour(juce::TextButton::textColourOnId, juce::Colours::black);
-            fx[i].onClick = [this, i] { cur = i; };
+            auto& k = knob[i]; addAndMakeVisible(k);
+            k.setSliderStyle(juce::Slider::RotaryHorizontalVerticalDrag); k.setTextBoxStyle(juce::Slider::NoTextBox, true, 0, 0);
+            k.setRange(0, 1); k.setValue(p.mix[i], juce::dontSendNotification);
+            k.setColour(juce::Slider::rotarySliderFillColourId, juce::Colour(cols[i]));
+            k.setColour(juce::Slider::thumbColourId, juce::Colours::white);
+            k.onDragEnd = [this, i] { p.mix[i] = (float) knob[i].getValue(); p.render(); };
         }
-        fx[0].setToggleState(true, juce::dontSendNotification);
-        setSize(900, 420); startTimerHz(30);
+        setSize(980, 540); startTimerHz(30);
     }
-    juce::Rectangle<int> wave() const { return { 10, 50, getWidth() - 20, getHeight() - 110 }; }
+    void open(const juce::File& f) { if (p.load(f)) { v0 = 0; v1 = 1; recB.setToggleState(false, juce::dontSendNotification); } }
+    bool isInterestedInFileDrag(const juce::StringArray&) override { return true; }
+    void filesDropped(const juce::StringArray& f, int, int) override { open(juce::File(f[0])); }
+    juce::Rectangle<int> wave() const { return { 12, 60, getWidth() - 24, 300 }; }
+    juce::Rectangle<int> mini() const { return { 12, 368, getWidth() - 24, 34 }; }
+    juce::Rectangle<int> card(int i) const { const int w = (getWidth() - 24) / 5; return { 12 + i * w, 414, w - 8, 112 }; }
     double toSong(float x) const { return juce::jlimit(0.0, 1.0, v0 + (x - wave().getX()) / wave().getWidth() * (v1 - v0)); }
     float toX(double t) const { return (float) (wave().getX() + (t - v0) / (v1 - v0) * wave().getWidth()); }
     void resized() override {
-        recB.setBounds(10, 10, 80, 30); undoB.setBounds(getWidth() - 190, 10, 85, 30); clearB.setBounds(getWidth() - 95, 10, 85, 30);
-        for (int i = 0; i < 5; ++i) fx[i].setBounds(10 + i * (getWidth() - 20) / 5, getHeight() - 50, (getWidth() - 20) / 5 - 6, 40);
+        loadB.setBounds(130, 14, 110, 30); playB.setBounds(248, 14, 60, 30); recB.setBounds(316, 14, 60, 30);
+        undoB.setBounds(getWidth() - 228, 14, 68, 30); redoB.setBounds(getWidth() - 154, 14, 68, 30); clearB.setBounds(getWidth() - 80, 14, 68, 30);
+        for (int i = 0; i < 5; ++i) knob[i].setBounds(card(i).getX() + 6, card(i).getY() + 48, 56, 56);
+    }
+    void bars(juce::Graphics& g, juce::Rectangle<int> r, double from, double to, bool colour) {
+        const int total = p.len, step = 5;
+        for (int x = 0; x < r.getWidth(); x += step) {
+            const double t = from + (to - from) * x / r.getWidth();
+            const int a = (int) (t * total), n = juce::jmin(total - a, juce::jmax(1, (int) ((to - from) * total * step / r.getWidth())));
+            if (n <= 0) continue;
+            juce::Colour c(0xff5c5c60);
+            if (colour) for (auto& b : p.blocks) if (t >= b.a && t <= b.b) c = juce::Colour(cols[b.f]);
+            const float h = juce::jmin(1.0f, p.wet.getMagnitude(0, a, n)) * r.getHeight() * 0.8f + 2;
+            g.setColour(c); g.fillRoundedRectangle((float) (r.getX() + x), r.getCentreY() - h / 2, 3.0f, h, 1.5f);
+        }
     }
     void paint(juce::Graphics& g) override {
         g.fillAll(juce::Colour(0xff151516));
-        g.setColour(juce::Colours::white); g.setFont(22.0f); g.drawText("voxpaint", 105, 10, 200, 30, juce::Justification::left);
-        const auto r = wave(); g.setColour(juce::Colour(0xff0d0d0e)); g.fillRect(r);
-        g.reduceClipRegion(r);
+        g.setColour(juce::Colours::white); g.setFont(24.0f); g.drawText("voxpaint", 14, 14, 110, 30, juce::Justification::left);
+        g.setColour(juce::Colour(0xff0d0d0e)); g.fillRoundedRectangle(wave().toFloat(), 8); g.fillRoundedRectangle(mini().toFloat(), 6);
         const int total = p.len;
-        if (total == 0) { g.setColour(juce::Colours::grey); g.drawText("Press REC, then play the vocal in FL Studio", r, juce::Justification::centred); return; }
-        auto block = [&](double a, double b, int f) { g.setColour(juce::Colour(cols[f]).withAlpha(0.3f)); g.fillRect(toX(a), (float) r.getY(), toX(b) - toX(a), (float) r.getHeight()); };
+        for (int i = 0; i < 5; ++i) {
+            const auto c = card(i); int count = 0; for (auto& b : p.blocks) count += b.f == i;
+            g.setColour(juce::Colour(0xff1b1b1d)); g.fillRoundedRectangle(c.toFloat(), 10);
+            g.setColour(juce::Colour(i == cur ? cols[i] : 0xff2c2c2f)); g.drawRoundedRectangle(c.toFloat().reduced(1), 10, i == cur ? 2.0f : 1.0f);
+            g.setColour(juce::Colour(cols[i])); g.fillEllipse((float) c.getRight() - 22, (float) c.getY() + 12, 10, 10);
+            g.setColour(juce::Colours::white); g.setFont(15.0f); g.drawText(names[i], c.getX() + 12, c.getY() + 8, 100, 18, juce::Justification::left);
+            g.setColour(juce::Colours::grey); g.setFont(12.0f);
+            g.drawText(count ? juce::String(count) + " AREAS" : juce::String("OFF"), c.getX() + 12, c.getY() + 28, 100, 14, juce::Justification::left);
+            g.drawText("MIX " + juce::String((int) (knob[i].getValue() * 100)) + "%", c.getX() + 68, c.getY() + 68, 90, 16, juce::Justification::left);
+        }
+        g.setFont(15.0f); g.setColour(juce::Colours::grey);
+        if (total == 0) { g.drawText("Drop an audio file here, click LOAD AUDIO, or press REC and play in FL", wave(), juce::Justification::centred); return; }
+        bars(g, mini(), 0, 1, true);
+        g.setColour(juce::Colours::white); g.drawRect((float) (mini().getX() + v0 * mini().getWidth()), (float) mini().getY(), (float) ((v1 - v0) * mini().getWidth()), (float) mini().getHeight());
+        g.reduceClipRegion(wave());
+        auto block = [&](double a, double b, int f) {
+            juce::Rectangle<float> r(toX(a), (float) wave().getY() + 24, toX(b) - toX(a), (float) wave().getHeight() - 32);
+            g.setColour(juce::Colour(cols[f]).withAlpha(0.16f)); g.fillRect(r);
+            g.setColour(juce::Colour(cols[f])); g.fillRect(r.withHeight(3));
+        };
         for (auto& b : p.blocks) block(b.a, b.b, b.f);
         if (start >= 0) block(juce::jmin(start, end), juce::jmax(start, end), cur);
-        g.setColour(juce::Colour(0xff8a8a90));
-        for (int x = r.getX(); x < r.getRight(); x += 4) {
-            const int a = (int) (toSong((float) x) * total), n = juce::jmin(total - a, juce::jmax(1, (int) ((v1 - v0) * total * 4 / r.getWidth())));
-            if (n <= 0) continue;
-            const float h = p.wet.getMagnitude(0, a, n) * r.getHeight();
-            g.fillRect((float) x, r.getCentreY() - h / 2, 2.0f, h + 1);
+        bars(g, wave().withTrimmedTop(24), v0, v1, true);
+        g.setColour(juce::Colours::grey); g.setFont(11.0f);
+        for (int i = 0; i < 10; ++i) {
+            const double sec = (v0 + (v1 - v0) * i / 10) * total / p.sr;
+            g.drawText(juce::String(sec, 2) + "s", wave().getX() + i * wave().getWidth() / 10 + 4, wave().getY() + 4, 60, 14, juce::Justification::left);
         }
-        g.setColour(juce::Colours::white); g.fillRect(toX((double) p.pos / total), (float) r.getY(), 2.0f, (float) r.getHeight());
+        g.setColour(juce::Colours::white); g.fillRect(toX((double) p.pos / total), (float) wave().getY(), 1.5f, (float) wave().getHeight());
     }
     void mouseDown(const juce::MouseEvent& e) override {
-        if (!wave().contains(e.getPosition()) || p.len == 0 || p.rec) return;
+        for (int i = 0; i < 5; ++i) if (card(i).contains(e.getPosition())) { cur = i; return; }
+        if (p.len == 0) return;
+        if (mini().contains(e.getPosition())) { mouseDrag(e); return; }
+        if (!wave().contains(e.getPosition()) || p.rec) return;
         const double t = toSong(e.position.x);
+        if (e.y < wave().getY() + 24) { p.pos = (int) (t * p.len); return; }
         if (e.mods.isRightButtonDown()) {
             for (int i = (int) p.blocks.size(); --i >= 0;)
                 if (t >= p.blocks[i].a && t <= p.blocks[i].b) { p.blocks.erase(p.blocks.begin() + i); p.render(); break; }
@@ -146,9 +219,15 @@ struct Editor : juce::AudioProcessorEditor, juce::Timer {
         }
         start = end = t;
     }
-    void mouseDrag(const juce::MouseEvent& e) override { if (start >= 0) end = toSong(e.position.x); }
+    void mouseDrag(const juce::MouseEvent& e) override {
+        if (start >= 0) end = toSong(e.position.x);
+        else if (mini().contains(e.getMouseDownPosition())) {
+            const double span = v1 - v0;
+            v0 = juce::jlimit(0.0, 1.0 - span, (double) (e.x - mini().getX()) / mini().getWidth() - span / 2); v1 = v0 + span;
+        }
+    }
     void mouseUp(const juce::MouseEvent&) override {
-        if (start >= 0 && std::abs(end - start) > 0.002 * (v1 - v0)) { p.blocks.push_back({ juce::jmin(start, end), juce::jmax(start, end), cur }); p.render(); }
+        if (start >= 0 && std::abs(end - start) > 0.002 * (v1 - v0)) { p.blocks.push_back({ juce::jmin(start, end), juce::jmax(start, end), cur }); p.redo.clear(); p.render(); }
         start = -1;
     }
     void mouseWheelMove(const juce::MouseEvent& e, const juce::MouseWheelDetails& w) override {
@@ -156,7 +235,7 @@ struct Editor : juce::AudioProcessorEditor, juce::Timer {
         const double span = juce::jlimit(0.01, 1.0, (v1 - v0) * (w.deltaY > 0 ? 0.8 : 1.25));
         v0 = juce::jlimit(0.0, 1.0 - span, c - rel * span); v1 = v0 + span;
     }
-    void timerCallback() override { repaint(); }
+    void timerCallback() override { playB.setButtonText(p.preview ? "STOP" : "PLAY"); repaint(); }
 };
 juce::AudioProcessorEditor* Proc::createEditor() { return new Editor(*this); }
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter() { return new Proc(); }
