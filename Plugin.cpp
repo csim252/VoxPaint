@@ -154,22 +154,27 @@ struct Proc : juce::AudioProcessor {
 
 struct Editor : juce::AudioProcessorEditor, juce::Timer, juce::FileDragAndDropTarget {
     Proc& p;
-    juce::TextButton loadB { "LOAD AUDIO" }, playB { "PLAY" }, recB { "REC" }, undoB { "UNDO" }, redoB { "REDO" }, clearB { "CLEAR" }, drawB { "DRAW" }, eraseB { "ERASE" }, loopB { "LOOP" };
+    juce::TextButton loadB { "LOAD AUDIO" }, playB { "PLAY" }, recB { "REC" }, undoB { "UNDO" }, redoB { "REDO" }, clearB { "CLEAR" }, drawB { "DRAW" }, eraseB { "ERASE" }, loopB { "LOOP" }, handB { "HAND" }, followB { "FOLLOW" }, snapB { "SNAP" };
+    int edit = -1, side = 0; float hover = -1;
+    bool panning = false, seeking = false; double panFrom = 0; int lastPos = 0;
     juce::Slider knob[8];
     std::unique_ptr<juce::FileChooser> chooser;
     int cur = 0; double v0 = 0, v1 = 1, start = -1, end = -1;
     Editor(Proc& o) : AudioProcessorEditor(o), p(o) {
-        for (auto* b : { &loadB, &playB, &recB, &undoB, &redoB, &clearB, &drawB, &eraseB, &loopB }) {
+        for (auto* b : { &loadB, &playB, &recB, &undoB, &redoB, &clearB, &drawB, &eraseB, &loopB, &handB, &followB, &snapB }) {
             addAndMakeVisible(b); b->setColour(juce::TextButton::buttonColourId, juce::Colour(0xff1e1e20));
         }
         recB.setClickingTogglesState(true); recB.setToggleState(p.rec, juce::dontSendNotification);
         recB.setColour(juce::TextButton::buttonOnColourId, juce::Colours::red);
         recB.onClick = [this] { p.rec = recB.getToggleState(); if (!p.rec) p.render(); };
-        for (auto* b : { &drawB, &eraseB }) { b->setRadioGroupId(2); b->setClickingTogglesState(true); b->setColour(juce::TextButton::buttonOnColourId, juce::Colour(0xff5546c8)); }
+        for (auto* b : { &drawB, &eraseB, &handB }) { b->setRadioGroupId(2); b->setClickingTogglesState(true); b->setColour(juce::TextButton::buttonOnColourId, juce::Colour(0xff5546c8)); }
         drawB.setToggleState(true, juce::dontSendNotification);
         loopB.setClickingTogglesState(true); loopB.setToggleState(p.loop, juce::dontSendNotification);
         loopB.setColour(juce::TextButton::buttonOnColourId, juce::Colour(0xff5546c8));
         loopB.onClick = [this] { p.loop = loopB.getToggleState(); };
+        followB.setClickingTogglesState(true); followB.setToggleState(true, juce::dontSendNotification);
+        followB.setColour(juce::TextButton::buttonOnColourId, juce::Colour(0xff5546c8));
+        snapB.setClickingTogglesState(true); snapB.setColour(juce::TextButton::buttonOnColourId, juce::Colour(0xff5546c8));
         loadB.onClick = [this] {
             chooser = std::make_unique<juce::FileChooser>("Load audio", juce::File(), "*.wav;*.mp3;*.flac;*.ogg;*.aif");
             chooser->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
@@ -187,19 +192,19 @@ struct Editor : juce::AudioProcessorEditor, juce::Timer, juce::FileDragAndDropTa
             k.setColour(juce::Slider::thumbColourId, juce::Colours::white);
             k.onDragEnd = [this, i] { p.mix[i] = (float) knob[i].getValue(); p.render(); };
         }
-        setSize(1100, 540); startTimerHz(30);
+        setResizable(true, true); setResizeLimits(1100, 540, 2200, 1200); setSize(1100, 660); startTimerHz(30);
     }
     void open(const juce::File& f) { if (p.load(f)) { v0 = 0; v1 = 1; recB.setToggleState(false, juce::dontSendNotification); } }
     bool isInterestedInFileDrag(const juce::StringArray&) override { return true; }
     void filesDropped(const juce::StringArray& f, int, int) override { open(juce::File(f[0])); }
-    juce::Rectangle<int> wave() const { return { 12, 60, getWidth() - 24, 300 }; }
-    juce::Rectangle<int> mini() const { return { 12, 368, getWidth() - 24, 34 }; }
-    juce::Rectangle<int> card(int i) const { const int w = (getWidth() - 24) / 8; int slot = 0; while (order[slot] != i) ++slot; return { 12 + slot * w, 414, w - 8, 112 }; }
+    juce::Rectangle<int> wave() const { return { 12, 60, getWidth() - 24, getHeight() - 240 }; }
+    juce::Rectangle<int> mini() const { return { 12, getHeight() - 172, getWidth() - 24, 34 }; }
+    juce::Rectangle<int> card(int i) const { const int w = (getWidth() - 24) / 8; int slot = 0; while (order[slot] != i) ++slot; return { 12 + slot * w, getHeight() - 126, w - 8, 112 }; }
     double toSong(float x) const { return juce::jlimit(0.0, 1.0, v0 + (x - wave().getX()) / wave().getWidth() * (v1 - v0)); }
     float toX(double t) const { return (float) (wave().getX() + (t - v0) / (v1 - v0) * wave().getWidth()); }
     void resized() override {
         drawB.setBounds(130, 14, 60, 30); eraseB.setBounds(194, 14, 60, 30); loadB.setBounds(266, 14, 110, 30);
-        playB.setBounds(380, 14, 60, 30); loopB.setBounds(444, 14, 60, 30); recB.setBounds(508, 14, 60, 30);
+        playB.setBounds(380, 14, 60, 30); loopB.setBounds(444, 14, 60, 30); recB.setBounds(508, 14, 60, 30); handB.setBounds(572, 14, 60, 30); followB.setBounds(636, 14, 74, 30); snapB.setBounds(714, 14, 64, 30);
         undoB.setBounds(getWidth() - 228, 14, 68, 30); redoB.setBounds(getWidth() - 154, 14, 68, 30); clearB.setBounds(getWidth() - 80, 14, 68, 30);
         for (int i = 0; i < 8; ++i) knob[i].setBounds(card(i).getX() + 6, card(i).getY() + 48, 56, 56);
     }
@@ -213,6 +218,35 @@ struct Editor : juce::AudioProcessorEditor, juce::Timer, juce::FileDragAndDropTa
             if (colour) for (auto& b : p.blocks) if (t >= b.a && t <= b.b) c = juce::Colour(cols[b.f]);
             const float h = juce::jmin(1.0f, p.wet.getMagnitude(0, a, n)) * r.getHeight() * 0.8f + 2;
             g.setColour(c); g.fillRoundedRectangle((float) (r.getX() + x), r.getCentreY() - h / 2, 3.0f, h, 1.5f);
+        }
+    }
+    double gridStep() const { return 60.0 / p.bpm * p.sr / 2 / juce::jmax(1, p.len.load()); } // 1/8 note
+    double snap(double t) const { return snapB.getToggleState() ? juce::jlimit(0.0, 1.0, std::round(t / gridStep()) * gridStep()) : t; }
+    juce::Colour colourAt(double t) const {
+        juce::Colour c(0xff7d86c9);
+        for (auto& b : p.blocks) if (t >= b.a && t <= b.b) c = juce::Colour(cols[b.f]);
+        return c;
+    }
+    void track(juce::Graphics& g, juce::Rectangle<int> r) {
+        const int total = p.len; const float mid = (float) r.getCentreY(), half = r.getHeight() * 0.47f;
+        const double beat = gridStep() * 2, beatPx = beat / (v1 - v0) * r.getWidth();
+        const int every = beatPx > 14 ? 1 : (beatPx * 4 > 14 ? 4 : 16);
+        for (int i = (int) (v0 / beat) / every * every; i * beat <= v1; i += every) {
+            const float x = toX(i * beat);
+            g.setColour(juce::Colours::white.withAlpha(i % 4 == 0 ? 0.16f : 0.06f)); g.fillRect(x, (float) wave().getY(), 1.0f, (float) wave().getHeight());
+            if (i % 4 == 0) { g.setColour(juce::Colours::grey); g.setFont(12.0f); g.drawText(juce::String(i / 4 + 1), (int) x + 4, wave().getY() + 4, 40, 14, juce::Justification::left); }
+        }
+        for (int x = 0; x < r.getWidth(); ++x) {
+            const double t = v0 + (v1 - v0) * x / r.getWidth();
+            const int a = (int) (t * total), n = juce::jmin(total - a, juce::jmax(1, (int) ((v1 - v0) * total / r.getWidth())));
+            if (n <= 0) continue;
+            const float* d = p.wet.getReadPointer(0, a);
+            float pk = 0, sum = 0; int count = 0;
+            for (int i = 0; i < n; i += juce::jmax(1, n / 64)) { const float v = std::abs(d[i]); pk = juce::jmax(pk, v); sum += v; ++count; }
+            const float h = juce::jmin(1.0f, pk) * half + 0.5f, core = juce::jmin(1.0f, sum / count) * half;
+            const auto c = colourAt(t);
+            g.setColour(c.withAlpha(0.45f)); g.fillRect((float) (r.getX() + x), mid - h, 1.0f, h * 2);
+            g.setColour(c.brighter(0.5f)); g.fillRect((float) (r.getX() + x), mid - core, 1.0f, core * 2 + 1);
         }
     }
     void paint(juce::Graphics& g) override {
@@ -239,16 +273,17 @@ struct Editor : juce::AudioProcessorEditor, juce::Timer, juce::FileDragAndDropTa
             juce::Rectangle<float> r(toX(a), (float) wave().getY() + 24, toX(b) - toX(a), (float) wave().getHeight() - 72);
             g.setColour(juce::Colour(cols[f]).withAlpha(0.16f)); g.fillRect(r);
             g.setColour(juce::Colour(cols[f])); g.fillRect(r.withHeight(3));
+            g.drawRect(r, 1.0f); g.fillRoundedRectangle(r.getX() - 2, r.getCentreY() - 16, 5, 32, 2); g.fillRoundedRectangle(r.getRight() - 3, r.getCentreY() - 16, 5, 32, 2);
+            g.setFont(12.0f); g.drawText(names[f], r.reduced(6, 6), juce::Justification::topLeft);
         };
         for (auto& b : p.blocks) block(b.a, b.b, b.f);
         if (start >= 0) block(juce::jmin(start, end), juce::jmax(start, end), cur);
-        bars(g, wave().withTrimmedTop(24).withTrimmedBottom(48), v0, v1, true);
+        track(g, wave().withTrimmedTop(24).withTrimmedBottom(48));
         for (int i = 0; i < 8; ++i) { g.setColour(juce::Colour(0xff1c1c1f)); g.fillRect(wave().getX(), wave().getBottom() - 44 + i * 5, wave().getWidth(), 1); }
         for (auto& b : p.blocks) { g.setColour(juce::Colour(cols[b.f])); g.fillRect(toX(b.a), (float) (wave().getBottom() - 45 + b.f * 5), toX(b.b) - toX(b.a), 3.0f); }
-        g.setColour(juce::Colours::grey); g.setFont(11.0f);
-        for (int i = 0; i < 10; ++i) {
-            const double sec = (v0 + (v1 - v0) * i / 10) * total / p.sr;
-            g.drawText(juce::String(sec, 2) + "s", wave().getX() + i * wave().getWidth() / 10 + 4, wave().getY() + 4, 60, 14, juce::Justification::left);
+        if (hover >= 0) {
+            g.setColour(juce::Colours::white.withAlpha(0.35f)); g.fillRect(hover, (float) wave().getY(), 1.0f, (float) wave().getHeight());
+            g.setFont(12.0f); g.drawText(juce::String(toSong(hover) * total / p.sr, 2) + "s", (int) hover + 5, wave().getY() + 26, 60, 14, juce::Justification::left);
         }
         g.setColour(juce::Colours::white); g.fillRect(toX((double) p.pos / total), (float) wave().getY(), 1.5f, (float) wave().getHeight());
     }
@@ -258,31 +293,65 @@ struct Editor : juce::AudioProcessorEditor, juce::Timer, juce::FileDragAndDropTa
         if (mini().contains(e.getPosition())) { mouseDrag(e); return; }
         if (!wave().contains(e.getPosition()) || p.rec) return;
         const double t = toSong(e.position.x);
-        if (e.y < wave().getY() + 24) { p.pos = (int) (t * p.len); return; }
+        if (handB.getToggleState() || e.mods.isMiddleButtonDown()) { panning = true; panFrom = v0; followB.setToggleState(false, juce::dontSendNotification); return; }
+        if (e.y < wave().getY() + 24) { seeking = true; p.pos = (int) (t * p.len); return; }
         if (e.mods.isRightButtonDown() || eraseB.getToggleState()) {
             for (int i = (int) p.blocks.size(); --i >= 0;)
                 if (t >= p.blocks[i].a && t <= p.blocks[i].b) { p.blocks.erase(p.blocks.begin() + i); p.render(); break; }
             return;
         }
-        start = end = t;
+        for (int i = (int) p.blocks.size(); --i >= 0;) {
+            if (std::abs(e.position.x - toX(p.blocks[i].a)) < 7) { edit = i; side = 0; return; }
+            if (std::abs(e.position.x - toX(p.blocks[i].b)) < 7) { edit = i; side = 1; return; }
+        }
+        start = end = snap(t);
     }
+    void mouseMove(const juce::MouseEvent& e) override {
+        hover = wave().contains(e.getPosition()) ? e.position.x : -1;
+        bool edge = false;
+        for (auto& b : p.blocks) edge = edge || std::abs(e.position.x - toX(b.a)) < 7 || std::abs(e.position.x - toX(b.b)) < 7;
+        setMouseCursor(handB.getToggleState() ? juce::MouseCursor::DraggingHandCursor : edge ? juce::MouseCursor::LeftRightResizeCursor : juce::MouseCursor::NormalCursor);
+    }
+    void mouseExit(const juce::MouseEvent&) override { hover = -1; }
     void mouseDrag(const juce::MouseEvent& e) override {
-        if (start >= 0) end = toSong(e.position.x);
+        if (panning) {
+            const double span = v1 - v0;
+            v0 = juce::jlimit(0.0, 1.0 - span, panFrom - (double) e.getDistanceFromDragStartX() / wave().getWidth() * span); v1 = v0 + span;
+        }
+        else if (seeking) p.pos = (int) (toSong(e.position.x) * p.len);
+        else if (edit >= 0 && edit < (int) p.blocks.size()) {
+            auto& b = p.blocks[edit]; const double t = snap(toSong(e.position.x));
+            if (side == 0) b.a = juce::jmin(t, b.b - 0.001 * (v1 - v0)); else b.b = juce::jmax(t, b.a + 0.001 * (v1 - v0));
+        }
+        else if (start >= 0) end = snap(toSong(e.position.x));
         else if (mini().contains(e.getMouseDownPosition())) {
             const double span = v1 - v0;
+            followB.setToggleState(false, juce::dontSendNotification);
             v0 = juce::jlimit(0.0, 1.0 - span, (double) (e.x - mini().getX()) / mini().getWidth() - span / 2); v1 = v0 + span;
         }
     }
     void mouseUp(const juce::MouseEvent&) override {
         if (start >= 0 && std::abs(end - start) > 0.002 * (v1 - v0)) { p.blocks.push_back({ juce::jmin(start, end), juce::jmax(start, end), cur }); p.redo.clear(); p.render(); }
-        start = -1;
+        if (edit >= 0) p.render();
+        start = -1; edit = -1; panning = seeking = false;
     }
     void mouseWheelMove(const juce::MouseEvent& e, const juce::MouseWheelDetails& w) override {
+        if (e.mods.isShiftDown() || std::abs(w.deltaX) > std::abs(w.deltaY)) {
+            const double width = v1 - v0, move = (w.deltaX != 0 ? w.deltaX : w.deltaY) > 0 ? -0.15 : 0.15;
+            followB.setToggleState(false, juce::dontSendNotification);
+            v0 = juce::jlimit(0.0, 1.0 - width, v0 + move * width); v1 = v0 + width; return;
+        }
         const double c = toSong(e.position.x), rel = (c - v0) / (v1 - v0);
         const double span = juce::jlimit(0.01, 1.0, (v1 - v0) * (w.deltaY > 0 ? 0.8 : 1.25));
         v0 = juce::jlimit(0.0, 1.0 - span, c - rel * span); v1 = v0 + span;
     }
-    void timerCallback() override { playB.setButtonText(p.preview ? "STOP" : "PLAY"); repaint(); }
+    void timerCallback() override { playB.setButtonText(p.preview ? "STOP" : "PLAY");
+        const int now = p.pos, total = p.len;
+        if (total > 0 && now != lastPos && followB.getToggleState() && !panning && !seeking && start < 0) {
+            const double t = (double) now / total, span = v1 - v0;
+            if (t < v0 || t > v0 + span * 0.9) { v0 = juce::jlimit(0.0, 1.0 - span, t - span * 0.1); v1 = v0 + span; }
+        }
+        lastPos = now; repaint(); }
 };
 juce::AudioProcessorEditor* Proc::createEditor() { return new Editor(*this); }
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter() { return new Proc(); }
