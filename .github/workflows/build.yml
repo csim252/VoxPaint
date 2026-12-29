@@ -9,5 +9,5 @@ jobs:
       - run: cmake --build build --config Release
       - uses: actions/upload-artifact@v4
         with:
-          name: VoxPaint-VST3
-          path: build/VoxPaint_artefacts/Release/VST3
+          name: LilBrush-VST3
+          path: build/LilBrush_artefacts/Release/VST3
