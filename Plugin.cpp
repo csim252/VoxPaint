@@ -90,14 +90,27 @@ struct Proc : juce::AudioProcessor {
         const juce::SpinLock::ScopedLockType l(lock);
         rec = false; preview = false; blocks.clear(); redo.clear(); dry.clear(); wet.clear();
         for (int c = 0; c < 2; ++c) { dry.copyFrom(c, 0, dst, c, 0, out); wet.copyFrom(c, 0, dst, c, 0, out); }
-        len = out; pos = 0; return true;
+        len = out; pos = 0; changed = true; return true;
     }
 
     Proc() : AudioProcessor(BusesProperties().withInput("In", juce::AudioChannelSet::stereo()).withOutput("Out", juce::AudioChannelSet::stereo())) {}
+    juce::MemoryBlock flac;
+    std::atomic<bool> changed { true };
+    // change sample rate without throwing the audio away
+    void allocate(double r) {
+        const int old = len; juce::AudioBuffer<float> keep;
+        if (old > 0) { keep.makeCopyOf(dry); keep.setSize(2, old + 8, true, true, false); }
+        dry.setSize(2, (int) (r * 240)); dry.clear(); int out = 0;
+        if (old > 0) {
+            const double ratio = sr / r; out = juce::jmin((int) (old / ratio), dry.getNumSamples());
+            for (int c = 0; c < 2; ++c) { juce::LagrangeInterpolator li; li.process(ratio, keep.getReadPointer(c), dry.getWritePointer(c), out, old + 8, 0); }
+        }
+        wet.makeCopyOf(dry); sr = r; len = out; changed = true;
+    }
     void prepareToPlay(double r, int) override {
         if (r == sr) return;
-        sr = r; len = 0; blocks.clear();
-        dry.setSize(2, (int) (r * 240)); wet.setSize(2, (int) (r * 240)); dry.clear(); wet.clear();
+        { const juce::SpinLock::ScopedLockType l(lock); allocate(r); }
+        render();
     }
     void processBlock(juce::AudioBuffer<float>& io, juce::MidiBuffer&) override {
         auto* head = getPlayHead(); juce::Optional<juce::AudioPlayHead::PositionInfo> p;
@@ -121,7 +134,7 @@ struct Proc : juce::AudioProcessor {
             if (rec) { dry.copyFrom(c, (int) s, io, c, 0, n); wet.copyFrom(c, (int) s, io, c, 0, n); }
             else if (s + n <= len) io.copyFrom(c, 0, wet, c, (int) s, n);
         }
-        if (rec) len = juce::jmax(len.load(), (int) s + n);
+        if (rec) { len = juce::jmax(len.load(), (int) s + n); changed = true; }
     }
     void render() {
         const int total = len; if (total == 0) return;
@@ -189,8 +202,53 @@ struct Proc : juce::AudioProcessor {
     void setCurrentProgram(int) override {}
     const juce::String getProgramName(int) override { return {}; }
     void changeProgramName(int, const juce::String&) override {}
-    void getStateInformation(juce::MemoryBlock&) override {}
-    void setStateInformation(const void*, int) override {}
+    // everything is stored inside the FL project (audio as lossless FLAC)
+    void getStateInformation(juce::MemoryBlock& dest) override {
+        const int total = len;
+        juce::MemoryOutputStream o(dest, false);
+        o.writeInt(0x4c694272); o.writeDouble(sr); o.writeDouble(bpm);
+        for (float m : mix) o.writeFloat(m);
+        o.writeInt((int) blocks.size());
+        for (auto& b : blocks) { o.writeDouble(b.a); o.writeDouble(b.b); o.writeInt(b.f); }
+        if (changed.exchange(false)) {
+            flac.reset();
+            if (total > 0) {
+                juce::FlacAudioFormat f;
+                auto* stream = new juce::MemoryOutputStream(flac, false);
+                std::unique_ptr<juce::AudioFormatWriter> w(f.createWriterFor(stream, sr, 2, 24, {}, 5));
+                if (w) w->writeFromAudioSampleBuffer(dry, 0, total); else delete stream;
+            }
+        }
+        o.write(flac.getData(), flac.getSize());
+    }
+    void setStateInformation(const void* data, int size) override {
+        juce::MemoryInputStream in(data, (size_t) size, false);
+        if (size < 24 || in.readInt() != 0x4c694272) return;
+        const double rate = in.readDouble(); bpm = in.readDouble();
+        for (float& m : mix) m = in.readFloat();
+        std::vector<Block> loaded;
+        for (int i = in.readInt(); --i >= 0 && !in.isExhausted();) {
+            Block b; b.a = in.readDouble(); b.b = in.readDouble(); b.f = in.readInt();
+            if (b.f >= 0 && b.f < 9) loaded.push_back(b);
+        }
+        const int at = (int) in.getPosition(), rest = size - at;
+        if (rate <= 0 || rest <= 0) return;
+        juce::FlacAudioFormat f;
+        std::unique_ptr<juce::AudioFormatReader> r(f.createReaderFor(new juce::MemoryInputStream(static_cast<const char*>(data) + at, (size_t) rest, false), true));
+        if (!r) return;
+        {
+            const juce::SpinLock::ScopedLockType l(lock);
+            const double device = sr > 0 ? sr : rate;
+            dry.setSize(2, (int) (rate * 240)); dry.clear();
+            const int n = (int) juce::jmin(r->lengthInSamples, (juce::int64) dry.getNumSamples());
+            r->read(&dry, 0, n, 0, true, true);
+            sr = rate; len = n; pos = 0; wet.makeCopyOf(dry);
+            if (device != rate) allocate(device);
+            changed = true;
+        }
+        blocks = loaded; redo.clear();
+        render();
+    }
 };
 
 struct Editor : juce::AudioProcessorEditor, juce::Timer, juce::FileDragAndDropTarget {
@@ -391,6 +449,7 @@ struct Editor : juce::AudioProcessorEditor, juce::Timer, juce::FileDragAndDropTa
         v0 = juce::jlimit(0.0, 1.0 - span, c - rel * span); v1 = v0 + span;
     }
     void timerCallback() override { playB.setButtonText(p.preview ? "STOP" : "PLAY");
+        for (int i = 0; i < 9; ++i) if (!knob[i].isMouseButtonDown()) knob[i].setValue(p.mix[i], juce::dontSendNotification);
         const int now = p.pos, total = p.len;
         if (total > 0 && now != lastPos && followB.getToggleState() && !panning && !seeking && start < 0) {
             const double t = (double) now / total, span = v1 - v0;
