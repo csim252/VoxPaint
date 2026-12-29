@@ -179,7 +179,7 @@ struct Proc : juce::AudioProcessor {
     }
     juce::AudioProcessorEditor* createEditor() override;
     bool hasEditor() const override { return true; }
-    const juce::String getName() const override { return "InkVox"; }
+    const juce::String getName() const override { return "LilBrush"; }
     void releaseResources() override {}
     bool acceptsMidi() const override { return false; }
     bool producesMidi() const override { return false; }
@@ -296,7 +296,7 @@ struct Editor : juce::AudioProcessorEditor, juce::Timer, juce::FileDragAndDropTa
     }
     void paint(juce::Graphics& g) override {
         g.fillAll(juce::Colour(0xff151516));
-        g.setColour(juce::Colours::white); g.setFont(24.0f); g.drawText("inkvox", 14, 14, 110, 30, juce::Justification::left);
+        g.setColour(juce::Colours::white); g.setFont(24.0f); g.drawText("lilbrush", 14, 14, 110, 30, juce::Justification::left);
         g.setColour(juce::Colour(0xff0d0d0e)); g.fillRoundedRectangle(wave().toFloat(), 8); g.fillRoundedRectangle(mini().toFloat(), 6);
         const int total = p.len;
         for (int i = 0; i < 9; ++i) {
