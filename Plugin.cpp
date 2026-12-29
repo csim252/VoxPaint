@@ -179,7 +179,7 @@ struct Proc : juce::AudioProcessor {
     }
     juce::AudioProcessorEditor* createEditor() override;
     bool hasEditor() const override { return true; }
-    const juce::String getName() const override { return "VoxPaint"; }
+    const juce::String getName() const override { return "InkVox"; }
     void releaseResources() override {}
     bool acceptsMidi() const override { return false; }
     bool producesMidi() const override { return false; }
@@ -227,11 +227,12 @@ struct Editor : juce::AudioProcessorEditor, juce::Timer, juce::FileDragAndDropTa
         clearB.onClick = [this] { p.blocks.clear(); p.redo.clear(); p.render(); };
         for (int i = 0; i < 9; ++i) {
             auto& k = knob[i]; addAndMakeVisible(k);
-            k.setSliderStyle(juce::Slider::RotaryHorizontalVerticalDrag); k.setTextBoxStyle(juce::Slider::NoTextBox, true, 0, 0);
+            k.setSliderStyle(juce::Slider::LinearHorizontal); k.setDoubleClickReturnValue(true, 1.0); k.setTextBoxStyle(juce::Slider::NoTextBox, true, 0, 0);
             k.setRange(0, 1); k.setValue(p.mix[i], juce::dontSendNotification);
-            k.setColour(juce::Slider::rotarySliderFillColourId, juce::Colour(cols[i]));
+            k.setColour(juce::Slider::trackColourId, juce::Colour(cols[i]));
             k.setColour(juce::Slider::thumbColourId, juce::Colours::white);
             k.onDragEnd = [this, i] { p.mix[i] = (float) knob[i].getValue(); p.render(); };
+            k.onValueChange = [this, i] { if (!knob[i].isMouseButtonDown()) { p.mix[i] = (float) knob[i].getValue(); p.render(); } };
         }
         // never keep the keyboard, so Space stays with FL Studio
         setWantsKeyboardFocus(false); setMouseClickGrabsKeyboardFocus(false);
@@ -250,7 +251,7 @@ struct Editor : juce::AudioProcessorEditor, juce::Timer, juce::FileDragAndDropTa
         drawB.setBounds(130, 14, 60, 30); eraseB.setBounds(194, 14, 60, 30); loadB.setBounds(266, 14, 110, 30);
         playB.setBounds(380, 14, 60, 30); loopB.setBounds(444, 14, 60, 30); recB.setBounds(508, 14, 60, 30); handB.setBounds(572, 14, 60, 30); followB.setBounds(636, 14, 74, 30); snapB.setBounds(714, 14, 64, 30);
         undoB.setBounds(getWidth() - 228, 14, 68, 30); redoB.setBounds(getWidth() - 154, 14, 68, 30); clearB.setBounds(getWidth() - 80, 14, 68, 30);
-        for (int i = 0; i < 9; ++i) knob[i].setBounds(card(i).getX() + 6, card(i).getY() + 48, 56, 56);
+        for (int i = 0; i < 9; ++i) knob[i].setBounds(card(i).getX() + 4, card(i).getY() + 74, card(i).getWidth() - 8, 32);
     }
     void bars(juce::Graphics& g, juce::Rectangle<int> r, double from, double to, bool colour) {
         const int total = p.len, step = 5;
@@ -295,7 +296,7 @@ struct Editor : juce::AudioProcessorEditor, juce::Timer, juce::FileDragAndDropTa
     }
     void paint(juce::Graphics& g) override {
         g.fillAll(juce::Colour(0xff151516));
-        g.setColour(juce::Colours::white); g.setFont(24.0f); g.drawText("voxpaint", 14, 14, 110, 30, juce::Justification::left);
+        g.setColour(juce::Colours::white); g.setFont(24.0f); g.drawText("inkvox", 14, 14, 110, 30, juce::Justification::left);
         g.setColour(juce::Colour(0xff0d0d0e)); g.fillRoundedRectangle(wave().toFloat(), 8); g.fillRoundedRectangle(mini().toFloat(), 6);
         const int total = p.len;
         for (int i = 0; i < 9; ++i) {
@@ -305,8 +306,8 @@ struct Editor : juce::AudioProcessorEditor, juce::Timer, juce::FileDragAndDropTa
             g.setColour(juce::Colour(cols[i])); g.fillEllipse((float) c.getRight() - 22, (float) c.getY() + 12, 10, 10);
             g.setColour(juce::Colours::white); g.setFont(15.0f); g.drawText(names[i], c.getX() + 12, c.getY() + 8, 100, 18, juce::Justification::left);
             g.setColour(juce::Colours::grey); g.setFont(12.0f);
-            g.drawText(count ? juce::String(count) + " AREAS" : juce::String("OFF"), c.getX() + 12, c.getY() + 28, 100, 14, juce::Justification::left);
-            g.drawText("MIX " + juce::String((int) (knob[i].getValue() * 100)) + "%", c.getX() + 68, c.getY() + 68, 90, 16, juce::Justification::left);
+            g.drawText(count ? juce::String(count) + (count == 1 ? " AREA" : " AREAS") : juce::String("OFF"), c.getX() + 12, c.getY() + 28, 100, 14, juce::Justification::left);
+            g.drawText("MIX " + juce::String((int) (knob[i].getValue() * 100)) + "%", c.getX() + 12, c.getY() + 54, 90, 16, juce::Justification::left);
         }
         g.setFont(15.0f); g.setColour(juce::Colours::grey);
         if (total == 0) { g.drawText("Drop an audio file here, click LOAD AUDIO, or press REC and play in FL", wave(), juce::Justification::centred); return; }
